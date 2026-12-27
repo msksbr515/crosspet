@@ -299,6 +299,7 @@ class CrossPetApp:
         self.cloud_gist = cloud_sync.GistClient()
         self.cloud_sync_running = False
         self.cloud_sync_dirty = False
+        self._cloud_sync_local_version = 0
         self.cloud_sync_error: str | None = None
         self.cloud_sync_message: str | None = None
         self.cloud_sync_preview: dict[str, Any] | None = None
@@ -3721,6 +3722,7 @@ class CrossPetApp:
         )
 
     def _mark_cloud_sync_dirty(self) -> None:
+        self._cloud_sync_local_version = getattr(self, "_cloud_sync_local_version", 0) + 1
         if not self._cloud_sync_connected():
             return
         self.cloud_sync_dirty = True
@@ -3805,7 +3807,12 @@ class CrossPetApp:
         st = self.cloud_sync_state.data
         device_id = str(st.get("deviceId") or "linux")
         gist_id = override_gist_id if override_gist_id is not None else st.get("gistId")
-        etag = None if (force or preview_only) else st.get("etag")
+        etag = cloud_sync.select_fetch_etag(
+            st.get("etag"),
+            force=force,
+            preview_only=preview_only,
+            dirty=self.cloud_sync_dirty,
+        )
         cursor_snap = st.get("cursor")
         sync_settings = bool(st.get("syncSettings", False))
         self.cloud_sync_running = True
@@ -3824,13 +3831,17 @@ class CrossPetApp:
                 return False
             GLib.idle_add(_ui)
 
-        def _after_compute(raw_res: Any, final_gid: str | None, next_etag: str | None) -> None:
+        def _after_compute(raw_res: Any, final_gid: str | None, next_etag: str | None, start_local_version: int) -> None:
             try:
                 res = json.loads(raw_res) if isinstance(raw_res, str) else None
             except ValueError:
                 res = None
             if not isinstance(res, dict):
                 finish("桌宠页面尚未就绪，请稍后再试", None)
+                return
+            err_msg = res.get("error")
+            if isinstance(err_msg, str) and err_msg.strip():
+                finish(err_msg, None)
                 return
             if preview_only:
                 self.pending_cloud_gist_id = final_gid
@@ -3868,6 +3879,19 @@ class CrossPetApp:
                         self.pending_cloud_token = None
                         self.pending_cloud_gist_id = None
                         self.cloud_sync_preview = None
+                    if getattr(self, "_cloud_sync_local_version", 0) != start_local_version:
+                        cur = self.cloud_sync_state.data
+                        if out_gid:
+                            cur["gistId"] = out_gid
+                        if out_etag:
+                            cur["etag"] = out_etag
+                        self.cloud_sync_state.save()
+                        self.cloud_sync_dirty = True
+                        if not is_retry:
+                            self._run_cloud_sync(False, True, token, out_gid, False, True)
+                        else:
+                            finish(None, "本地有新变化，稍后将自动再次同步")
+                        return False
                     merged = res.get("mergedLocal") if isinstance(res.get("mergedLocal"), dict) else {}
                     if isinstance(merged.get("notebook"), dict):
                         self._save_json_file(self.notebook_file, merged["notebook"])
@@ -3915,6 +3939,7 @@ class CrossPetApp:
                         break
                 if not target_gid:
                     def _compute_empty() -> bool:
+                        start_local_version = getattr(self, "_cloud_sync_local_version", 0)
                         args = {
                             "local": {
                                 "notebook": self._read_json_dict(self.notebook_file),
@@ -3926,9 +3951,13 @@ class CrossPetApp:
                             "cursor": cursor_snap,
                             "device": {"id": device_id, "name": platform.node() or "Linux", "platform": "linux"},
                             "syncSettings": sync_settings,
+                            "expectRemote": False,
                             "nowMs": int(time.time() * 1000),
                         }
-                        self.js(f"computeCloudSync({json.dumps(args, ensure_ascii=False)})", lambda r: _after_compute(r, None, None))
+                        self.js(
+                            f"computeCloudSync({json.dumps(args, ensure_ascii=False)})",
+                            lambda r: _after_compute(r, None, None, start_local_version),
+                        )
                         return False
                     GLib.idle_add(_compute_empty)
                     return
@@ -3937,16 +3966,24 @@ class CrossPetApp:
                 if not gr.ok:
                     finish(f"读取 Gist 失败：{gr.error}", None)
                     return
-                if gr.not_modified and not self.cloud_sync_dirty:
+                if gr.not_modified:
                     def _nm() -> bool:
-                        self.cloud_sync_state.data["lastSyncAt"] = int(time.time() * 1000)
-                        self.cloud_sync_state.save()
-                        finish(None, "已是最新")
+                        if not self.cloud_sync_dirty:
+                            if gr.etag:
+                                self.cloud_sync_state.data["etag"] = gr.etag
+                            self.cloud_sync_state.data["lastSyncAt"] = int(time.time() * 1000)
+                            self.cloud_sync_state.save()
+                            finish(None, "已是最新")
+                        elif not is_retry:
+                            self._run_cloud_sync(False, True, token, target_gid, persist_connection, True)
+                        else:
+                            finish("云端状态未更新，请稍后重试", None)
                         return False
                     GLib.idle_add(_nm)
                     return
 
                 def _compute_remote() -> bool:
+                    start_local_version = getattr(self, "_cloud_sync_local_version", 0)
                     local_payload = {
                         "notebook": self._read_json_dict(self.notebook_file),
                         "cards": self._read_json_dict(self.cards_file),
@@ -3960,15 +3997,22 @@ class CrossPetApp:
                             remote_obj = json.loads(parsed_raw) if isinstance(parsed_raw, str) else None
                         except ValueError:
                             remote_obj = None
+                        if not isinstance(remote_obj, dict):
+                            finish("解析云端存档失败，已中止同步以防覆盖其他设备数据", None)
+                            return
                         args = {
                             "local": local_payload,
                             "remote": remote_obj,
                             "cursor": cursor_snap,
                             "device": {"id": device_id, "name": platform.node() or "Linux", "platform": "linux"},
                             "syncSettings": sync_settings,
+                            "expectRemote": True,
                             "nowMs": int(time.time() * 1000),
                         }
-                        self.js(f"computeCloudSync({json.dumps(args, ensure_ascii=False)})", lambda r: _after_compute(r, target_gid, gr.etag))
+                        self.js(
+                            f"computeCloudSync({json.dumps(args, ensure_ascii=False)})",
+                            lambda r: _after_compute(r, target_gid, gr.etag, start_local_version),
+                        )
                     self.js(f"JSON.stringify(CloudSync.parseRemoteGist({gist_js}, {ov_js}))", _after_parse)
                     return False
                 GLib.idle_add(_compute_remote)

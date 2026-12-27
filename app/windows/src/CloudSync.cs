@@ -11,6 +11,13 @@ using System.Threading.Tasks;
 
 namespace CrossPet
 {
+    /// <summary>同步策略纯函数（便于单测覆盖）。</summary>
+    static class CloudSyncPolicy
+    {
+        public static string SelectFetchETag(string etag, bool force, bool previewOnly, bool dirty) =>
+            (force || previewOnly || dirty || string.IsNullOrWhiteSpace(etag)) ? null : etag;
+    }
+
     /// <summary>同步前本地快照备份（最多保留 keep 份）。</summary>
     static class CloudSyncBackup
     {

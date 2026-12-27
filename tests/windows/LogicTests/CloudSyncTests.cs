@@ -29,11 +29,16 @@ static class CloudSyncTests
             try { if (Directory.Exists(tmp)) Directory.Delete(tmp, true); } catch { }
         }
 
-        // 2. Gist payload builder
+        // 2. Gist payload builder & fetch ETag policy
         var payload = GistClient.BuildGistPayload("CrossPet \"Sync\"", new Dictionary<string, string> { ["a.json"] = "{\"k\":1}" }, isPublic: false);
         check("Gist 请求体：私有 + 转义正确", payload.Contains("\"public\":false") && payload.Contains("CrossPet \\\"Sync\\\"") && payload.Contains("\\\"k\\\":1"));
+        check("ETag 策略：dirty/force/previewOnly 时跳过 If-None-Match",
+            CloudSyncPolicy.SelectFetchETag("\"v1\"", force: false, previewOnly: false, dirty: true) == null &&
+            CloudSyncPolicy.SelectFetchETag("\"v1\"", force: true, previewOnly: false, dirty: false) == null &&
+            CloudSyncPolicy.SelectFetchETag("\"v1\"", force: false, previewOnly: true, dirty: false) == null &&
+            CloudSyncPolicy.SelectFetchETag("\"v1\"", force: false, previewOnly: false, dirty: false) == "\"v1\"");
 
-        // 3. GistClient loopback HTTP tests (304, POST, PATCH, truncated raw_url)
+        // 3. GistClient loopback HTTP tests (304, POST, PATCH, truncated raw_url ok & 500)
         var port = FreePort();
         var listener = new HttpListener();
         listener.Prefixes.Add($"http://127.0.0.1:{port}/");
@@ -41,7 +46,7 @@ static class CloudSyncTests
         string seenIfNoneMatch = null, seenMethodPatch = null;
         var serverTask = Task.Run(async () =>
         {
-            for (var i = 0; i < 4; i++)
+            for (var i = 0; i < 5; i++)
             {
                 var ctx = await listener.GetContextAsync();
                 var req = ctx.Request;
@@ -57,6 +62,10 @@ static class CloudSyncTests
                     var b = Encoding.UTF8.GetBytes("{\"raw\":true}");
                     resp.StatusCode = 200;
                     resp.OutputStream.Write(b, 0, b.Length);
+                }
+                else if (req.Url.AbsolutePath == "/raw/fail.json")
+                {
+                    resp.StatusCode = 500;
                 }
                 else if (req.Url.AbsolutePath == "/gists" && req.HttpMethod == "POST")
                 {
@@ -84,6 +93,9 @@ static class CloudSyncTests
 
             var rRaw = client.FetchRawAsync("tok", $"http://127.0.0.1:{port}/raw/nb.json").GetAwaiter().GetResult();
             check("GistClient：支持 truncated raw_url 回退拉取", rRaw.Ok && rRaw.Body == "{\"raw\":true}");
+
+            var rRawFail = client.FetchRawAsync("tok", $"http://127.0.0.1:{port}/raw/fail.json").GetAwaiter().GetResult();
+            check("GistClient：truncated raw_url 返回 500 时标记失败", !rRawFail.Ok && rRawFail.StatusCode == 500);
 
             var rCreate = client.CreateGistAsync("tok", "CrossPet Cloud Sync", new Dictionary<string, string> { ["crosspet-meta.json"] = "{}" }).GetAwaiter().GetResult();
             check("GistClient：POST 创建私有 Gist", rCreate.Ok && rCreate.StatusCode == 201 && rCreate.ETag == "\"v2\"");

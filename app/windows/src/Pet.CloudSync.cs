@@ -44,6 +44,7 @@ namespace CrossPet
         static readonly GistClient cloudGist = new GistClient();
         Dictionary<string, object> cloudSyncState;
         bool cloudSyncRunning, cloudSyncDirty;
+        int cloudSyncLocalVersion;
         string cloudSyncError, cloudSyncMessage;
         Dictionary<string, object> cloudSyncPreview;
         string pendingCloudToken, pendingCloudGistId;
@@ -101,6 +102,7 @@ namespace CrossPet
 
         void MarkCloudSyncDirty()
         {
+            cloudSyncLocalVersion++;
             if (!CloudSyncConnected) return;
             cloudSyncDirty = true;
             if (cloudSyncDebounce == null)
@@ -185,7 +187,7 @@ namespace CrossPet
             return Store.Json.DeserializeObject(raw) as string;
         }
 
-        async Task<(bool ok, string gistId, string etag, bool notModified, Dictionary<string, object> remote, string err)> FetchRemoteGistAsync(string token, string gistId, string etag, bool force)
+        async Task<(bool ok, string gistId, string etag, bool notModified, Dictionary<string, object> remote, string err)> FetchRemoteGistAsync(string token, string gistId, string etag, bool skipEtag)
         {
             if (string.IsNullOrWhiteSpace(gistId))
             {
@@ -198,7 +200,7 @@ namespace CrossPet
                 else
                     return (true, null, null, false, null, null);
             }
-            var getResp = await cloudGist.GetGistAsync(token, gistId, force ? null : etag);
+            var getResp = await cloudGist.GetGistAsync(token, gistId, skipEtag ? null : etag);
             if (getResp.NotModified) return (true, gistId, getResp.ETag ?? etag, true, null, null);
             if (!getResp.Ok) return (false, gistId, null, false, null, $"读取 Gist 失败：{getResp.Error}");
             var gistObj = Store.Json.DeserializeObject(getResp.Body) as Dictionary<string, object>;
@@ -212,12 +214,15 @@ namespace CrossPet
                         fd.TryGetValue("raw_url", out var ru) && ru is string rawUrl && !string.IsNullOrWhiteSpace(rawUrl))
                     {
                         var rawResp = await cloudGist.FetchRawAsync(token, rawUrl);
-                        if (rawResp.Ok) overrides[kv.Key] = rawResp.Body;
+                        if (!rawResp.Ok) return (false, gistId, null, false, null, $"读取云端分片失败（{kv.Key}）：{rawResp.Error}");
+                        overrides[kv.Key] = rawResp.Body;
                     }
                 }
             }
             var parsedJson = await EvalCloudJsonAsync($"JSON.stringify(CloudSync.parseRemoteGist({Store.Json.Serialize(gistObj)}, {Store.Json.Serialize(overrides)}))");
             var parsed = parsedJson != null ? Store.Json.DeserializeObject(parsedJson) as Dictionary<string, object> : null;
+            if (!string.IsNullOrWhiteSpace(gistId) && parsed == null)
+                return (false, gistId, null, false, null, "解析云端存档失败，已中止同步以防覆盖其他设备数据");
             return (true, gistId, getResp.ETag, false, parsed, null);
         }
 
@@ -233,15 +238,33 @@ namespace CrossPet
             PushSettings();
             try
             {
-                var fetched = await FetchRemoteGistAsync(token, gistId, etag, force || previewOnly);
+                var effectiveEtag = CloudSyncPolicy.SelectFetchETag(etag, force, previewOnly, cloudSyncDirty);
+                var fetched = await FetchRemoteGistAsync(token, gistId, effectiveEtag, effectiveEtag == null);
                 if (!fetched.ok) { cloudSyncError = fetched.err; return; }
-                if (fetched.notModified && !cloudSyncDirty)
+                if (fetched.notModified)
                 {
-                    st["lastSyncAt"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                    SaveCloudSyncState();
-                    cloudSyncMessage = "已是最新";
+                    if (!cloudSyncDirty)
+                    {
+                        if (!string.IsNullOrWhiteSpace(fetched.etag)) st["etag"] = fetched.etag;
+                        st["lastSyncAt"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                        SaveCloudSyncState();
+                        cloudSyncMessage = "已是最新";
+                        return;
+                    }
+                    if (!isRetry)
+                    {
+                        await RunCloudSyncAsync(false, true, token, fetched.gistId, persistConnection, isRetry: true);
+                        return;
+                    }
+                    cloudSyncError = "云端状态未更新，请稍后重试";
                     return;
                 }
+                if (!string.IsNullOrWhiteSpace(fetched.gistId) && fetched.remote == null)
+                {
+                    cloudSyncError = "未读取到云端存档，已中止同步以防覆盖其他设备数据";
+                    return;
+                }
+                var startLocalVersion = cloudSyncLocalVersion;
                 var localObj = new Dictionary<string, object>
                 {
                     ["notebook"] = Store.ReadJson(NotebookFile),
@@ -256,12 +279,18 @@ namespace CrossPet
                     ["cursor"] = st.TryGetValue("cursor", out var cv) ? cv : null,
                     ["device"] = new Dictionary<string, object> { ["id"] = st["deviceId"], ["name"] = Environment.MachineName, ["platform"] = "windows" },
                     ["syncSettings"] = CloudSyncSettingsOn,
+                    ["expectRemote"] = !string.IsNullOrWhiteSpace(fetched.gistId),
                     ["nowMs"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 };
                 var resultJson = await EvalCloudJsonAsync($"computeCloudSync({Store.Json.Serialize(argsObj)})");
                 if (resultJson == null || !(Store.Json.DeserializeObject(resultJson) is Dictionary<string, object> res))
                 {
                     cloudSyncError = "桌宠页面尚未就绪，请稍后再试";
+                    return;
+                }
+                if (res.TryGetValue("error", out var errObj) && errObj is string errStr && !string.IsNullOrWhiteSpace(errStr))
+                {
+                    cloudSyncError = errStr;
                     return;
                 }
                 if (previewOnly)
@@ -306,6 +335,20 @@ namespace CrossPet
                 {
                     CloudSyncTokenStore.Write(token);
                     pendingCloudToken = null; pendingCloudGistId = null; cloudSyncPreview = null;
+                }
+                if (cloudSyncLocalVersion != startLocalVersion)
+                {
+                    if (!string.IsNullOrWhiteSpace(finalGistId)) st["gistId"] = finalGistId;
+                    if (!string.IsNullOrWhiteSpace(finalEtag)) st["etag"] = finalEtag;
+                    SaveCloudSyncState();
+                    cloudSyncDirty = true;
+                    if (!isRetry)
+                    {
+                        await RunCloudSyncAsync(false, true, token, finalGistId, persistConnection: false, isRetry: true);
+                        return;
+                    }
+                    cloudSyncMessage = "本地有新变化，稍后将自动再次同步";
+                    return;
                 }
                 if (res.TryGetValue("mergedLocal", out var ml) && ml is Dictionary<string, object> merged)
                 {

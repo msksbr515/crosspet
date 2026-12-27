@@ -50,6 +50,28 @@ class _MockGistHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'{"raw":true}')
             return
+        if self.path == "/gists/gtruncfail":
+            port = self.server.server_port
+            body = json.dumps({
+                "id": "gtruncfail",
+                "files": {
+                    "crosspet-notebook.json": {
+                        "truncated": True,
+                        "raw_url": f"http://127.0.0.1:{port}/raw/fail.json",
+                        "content": "{}",
+                    }
+                },
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("ETag", '"vtf"')
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == "/raw/fail.json":
+            self.send_response(500)
+            self.end_headers()
+            return
         self.send_response(404)
         self.end_headers()
 
@@ -94,6 +116,12 @@ class LinuxCloudSyncTests(unittest.TestCase):
             self.assertEqual(len(dirs), 5)
             self.assertTrue((dirs[-1] / "notebook.json").is_file())
 
+    def test_select_fetch_etag_skips_when_dirty(self) -> None:
+        self.assertIsNone(cloud_sync.select_fetch_etag('"v1"', force=False, preview_only=False, dirty=True))
+        self.assertIsNone(cloud_sync.select_fetch_etag('"v1"', force=True, preview_only=False, dirty=False))
+        self.assertIsNone(cloud_sync.select_fetch_etag('"v1"', force=False, preview_only=True, dirty=False))
+        self.assertEqual(cloud_sync.select_fetch_etag('"v1"', force=False, preview_only=False, dirty=False), '"v1"')
+
     def test_gist_client_304_truncated_post_patch(self) -> None:
         server = ThreadingHTTPServer(("127.0.0.1", 0), _MockGistHandler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -108,6 +136,10 @@ class LinuxCloudSyncTests(unittest.TestCase):
             rt = client.get_gist("tok", "gtrunc")
             self.assertTrue(rt.ok)
             self.assertEqual(rt.overrides.get("crosspet-notebook.json"), '{"raw":true}')
+
+            rtf = client.get_gist("tok", "gtruncfail")
+            self.assertFalse(rtf.ok)
+            self.assertEqual(rtf.status, 500)
 
             rc = client.create_gist("tok", "CrossPet Cloud Sync", {"crosspet-meta.json": "{}"})
             self.assertTrue(rc.ok)

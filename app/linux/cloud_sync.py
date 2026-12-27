@@ -95,6 +95,18 @@ class CloudSyncState:
             pass
 
 
+def select_fetch_etag(
+    etag: str | None,
+    *,
+    force: bool,
+    preview_only: bool,
+    dirty: bool,
+) -> str | None:
+    if force or preview_only or dirty or not etag or not etag.strip():
+        return None
+    return etag
+
+
 def save_pre_sync_backup(
     root: Path,
     filenames: tuple[str, ...] = CLOUD_SYNC_FILES,
@@ -208,8 +220,13 @@ class GistClient:
                     and info["raw_url"]
                 ):
                     raw_res = self.fetch_raw(token, info["raw_url"])
-                    if raw_res.ok:
-                        res.overrides[name] = raw_res.text
+                    if not raw_res.ok:
+                        return GistResult(
+                            ok=False,
+                            status=raw_res.status,
+                            error=f"读取分片 {name} 失败：{raw_res.error}",
+                        )
+                    res.overrides[name] = raw_res.text
         return res
 
     def create_gist(self, token: str, description: str, files: dict[str, str]) -> GistResult:
